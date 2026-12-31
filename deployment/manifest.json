@@ -4,11 +4,11 @@
     "commit": "f84c873ee3dd272ba8e20f4221bc3c2f78561115"
   },
   "core": {
-    "version": "10.1.10",
-    "commit": "df67837233a32951a9c9d12d79f2ad20d2df8e73"
+    "version": "10.2.0",
+    "commit": "60de08fc6572fd9c281bebaa58f724db898abcf9"
   },
   "admin": {
-    "version": "6.1.6",
-    "commit": "246e750bfeb54876b7518b34b7cd78315ac5cc9b"
+    "version": "6.2.0",
+    "commit": "d5d2a4cd1dbf47aa2afeee570736badc84231a96"
   }
 }

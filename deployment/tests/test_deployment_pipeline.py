@@ -1062,10 +1062,13 @@ class DeploymentPipelineTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest = json.loads((DEPLOYMENT_DIR / "manifest.json").read_text(encoding="utf-8"))
         output_text = gh_output.read_text(encoding="utf-8")
-        self.assertIn("shiroi_sha=f84c873ee3dd272ba8e20f4221bc3c2f78561115", output_text)
-        self.assertIn("core_version=10.1.10", output_text)
-        self.assertIn("admin_version=6.1.6", output_text)
+        self.assertIn(f"shiroi_sha={manifest['shiroi']['commit']}", output_text)
+        self.assertIn(f"core_sha={manifest['core']['commit']}", output_text)
+        self.assertIn(f"admin_sha={manifest['admin']['commit']}", output_text)
+        self.assertIn(f"core_version={manifest['core']['version']}", output_text)
+        self.assertIn(f"admin_version={manifest['admin']['version']}", output_text)
 
     # --- Preflight baseline tests ---
 
