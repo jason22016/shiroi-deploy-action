@@ -10,12 +10,12 @@
 
 ## 维护者手动安装
 
-`site-deploy.yml` 是首次安装新 Core/Admin 的手动工具，不会被后台按钮调用，不自动跟随分支或最新上游。
+`site-deploy.yml` 是手动部署新 Core/Admin 的工具，不会被后台按钮调用，不自动跟随分支或最新上游。
 
-1. 在 `deployment/manifest.json` 固定审查过的三个组件提交 SHA 与版本。首次切换仅更新 Core/Admin；安装工作流不构建、不替换、不重启 Shiroi。清单中的前端 SHA 仅记录当前基线。
-2. 经生产变更确认后，在 GitHub Actions 手动运行 `Install private update sources`，填写含此清单的部署仓库完整 SHA、唯一任务编号和已通过预检的 `backup_id`。`check_only=true` 只校验清单。
-3. 合并前先运行 `Verify private-update rollback backup`，保存运行中容器的实际文件快照、原配置、站点数据目录与 MongoDB 备份，并在隔离 MongoDB 中实际恢复核验。安装时核对备份后没有发生程序或配置变更，再切换、检查健康与内容/设置指纹，执行一次真实旧版回退演练，最后重新安装新版。失败时执行同一回退脚本。
-4. 确认 Core 10.1.10、Admin 6.1.6；登录后台检查原通知的请求走 `/api/v2/update/releases`。没有私有 Release 时不会提示上游版本。
+1. 在 `deployment/manifest.json` 固定审查过的三个组件提交 SHA 与版本。安装工作流仅更新 Core/Admin，不构建、不替换、不重启 Shiroi；清单中的前端 SHA 仅记录当前基线，`deploy.sh` 只校验清单字段格式，不再硬编码旧前端提交。
+2. 每次部署前先运行 `Verify private-update rollback backup`，保存运行中容器的实际文件快照、原配置、站点数据目录与 MongoDB 备份，并在隔离 MongoDB 中实际恢复核验。预检会核对运行中的 `mx-server` 镜像与 `site-deployment/current.json` 记录的 `imageId`（或由其衍生的已校验回退快照；仅在首次安装前尚无 `current.json` 时回退比对旧验证镜像）。
+3. 经生产变更确认后，在 GitHub Actions 手动运行 `Install private update sources`，填写含此清单的部署仓库完整 SHA、唯一任务编号和刚通过预检的 `backup_id`。`check_only=true` 只校验清单。安装时核对备份后没有发生程序或配置变更，再切换、检查健康与内容/设置指纹，执行一次真实旧版回退演练，最后重新安装新版并刷新 `site-deployment/current.json`。失败时执行同一回退脚本。
+4. 确认线上 Core 与 Admin 版本符合本次清单；登录后台检查原通知的请求走 `/api/v2/update/releases`。没有私有 Release 时不会提示上游版本。
 
 安装脚本沿用已经验证的服务器路径、数据挂载和镜像基础。明确设置 `MX_ADMIN_DEPLOY_MANAGED=false`，启用原 Admin 安装接口。
 

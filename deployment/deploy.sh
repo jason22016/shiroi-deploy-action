@@ -19,6 +19,25 @@ cd "$incoming"
 sha256sum -c SHA256SUMS
 cp source-manifest.json release-sha SHA256SUMS "$state/"
 printf '%s\n' "$backup" > "$state/rollback-backup"
+python3 - "$state/source-manifest.json" <<'PY'
+import json, pathlib, re, sys
+
+try:
+  manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+except Exception as exc:
+  raise SystemExit(f'Failed to parse source-manifest.json: {exc}') from exc
+if not isinstance(manifest, dict) or set(manifest) != {'core', 'admin', 'shiroi'}:
+  raise SystemExit('Invalid source-manifest.json components')
+for name, item in manifest.items():
+  if not isinstance(item, dict):
+    raise SystemExit(f'Invalid manifest entry for {name}')
+  commit = item.get('commit')
+  version = item.get('version')
+  if not isinstance(commit, str) or not re.fullmatch(r'[a-f0-9]{40}', commit):
+    raise SystemExit(f'Invalid commit SHA for {name}')
+  if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+    raise SystemExit(f'Invalid version for {name}')
+PY
 core_version=$(python3 -c 'import json;print(json.load(open("source-manifest.json"))["core"]["version"])')
 admin_version=$(python3 -c 'import json;print(json.load(open("source-manifest.json"))["admin"]["version"])')
 # The accepted original container must still be running; never overwrite intervening updates.
@@ -28,7 +47,6 @@ import json,pathlib,sys
 b=pathlib.Path(sys.argv[1]);s=pathlib.Path(sys.argv[2]);old=json.loads((b/'core-before.json').read_text())[0];now=json.loads((s/'core-before.json').read_text())[0]
 assert old['Id']==now['Id'] and old['Image']==now['Image'],'Production changed after backup; prepare a fresh backup'
 assert old['Config']==now['Config'],'Runtime configuration changed after backup'
-assert json.loads((s/'source-manifest.json').read_text())['shiroi']['commit']=='6047be878d039a93d750037ea5b46c73e97b32e5'
 PY
 sha256sum -c "$backup/config-before.sha256" >/dev/null
 docker exec mx-server sh -c 'cd /app && find admin -type f -print0 | sort -z | xargs -0 sha256sum' > "$state/admin-files-before.sha256"
