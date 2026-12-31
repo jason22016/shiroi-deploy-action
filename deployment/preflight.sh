@@ -6,14 +6,98 @@ run_id=${1:?Run id required}
 root=$HOME/site-update-backups
 backup=$root/$run_id
 compose_dir=$HOME/mx-space/core
+record_dir=$compose_dir/data/mx-space/site-deployment
 incoming=/tmp/private-update-preflight-$run_id
 mkdir -p "$root"
 exec 9>"$root/operation.lock"
 flock -w 120 9
 test ! -e "$backup"
+# Freeze the accepted baseline against site-deployment/current.json (or legacy verification baseline before first install).
+mx_running=$(docker inspect mx-server --format '{{.State.Running}}')
+if test "$mx_running" != true; then
+  echo 'ERROR: mx-server container is not running' >&2
+  exit 1
+fi
+actual_image=$(docker inspect mx-server --format '{{.Image}}')
+legacy_baseline_image=''
+if ! test -e "$record_dir/current.json" && ! test -L "$record_dir/current.json"; then
+  if ! legacy_baseline_image=$(docker image inspect jason-core-verification:36262517016 --format '{{.Id}}' 2>/dev/null); then
+    echo "ERROR: Missing $record_dir/current.json and fallback image jason-core-verification:36262517016 is unavailable" >&2
+    exit 1
+  fi
+fi
+python3 - "$actual_image" "$record_dir/current.json" "$root" "$legacy_baseline_image" <<'PY'
+import json, pathlib, re, sys
+
+actual_image = sys.argv[1].strip()
+current_path = pathlib.Path(sys.argv[2])
+backup_root = pathlib.Path(sys.argv[3])
+legacy_image = sys.argv[4].strip()
+sha_re = re.compile(r'^sha256:[a-f0-9]{64}$')
+
+if not sha_re.fullmatch(actual_image):
+  raise SystemExit(f'Invalid running mx-server image id: {actual_image!r}')
+
+if current_path.exists() or current_path.is_symlink():
+  if not current_path.is_file():
+    raise SystemExit(f'Deployment record is not a regular file: {current_path}')
+  try:
+    record = json.loads(current_path.read_text(encoding='utf-8'))
+  except Exception as exc:
+    raise SystemExit(f'Failed to parse {current_path}: {exc}') from exc
+  if not isinstance(record, dict):
+    raise SystemExit(f'Invalid deployment record format in {current_path}')
+  expected_image = record.get('imageId')
+  if not isinstance(expected_image, str) or not sha_re.fullmatch(expected_image):
+    raise SystemExit(f'Invalid or missing imageId in {current_path}')
+  baseline_source = str(current_path)
+else:
+  if not sha_re.fullmatch(legacy_image):
+    raise SystemExit('Missing site-deployment/current.json and invalid legacy verification baseline image')
+  expected_image = legacy_image
+  baseline_source = 'jason-core-verification:36262517016'
+
+if actual_image != expected_image:
+  snapshot_parents = {}
+  if backup_root.is_dir():
+    for entry in backup_root.iterdir():
+      if entry.is_symlink() or not entry.is_dir() or not re.fullmatch(r'[0-9]+', entry.name):
+        continue
+      try:
+        if (entry / 'status').read_text(encoding='utf-8').strip() != 'verified':
+          continue
+        snap_id = (entry / 'snapshot-image-id').read_text(encoding='utf-8').strip()
+        before_data = json.loads((entry / 'core-before.json').read_text(encoding='utf-8'))
+        before_id = before_data[0]['Image'].strip()
+      except Exception:
+        continue
+      if sha_re.fullmatch(snap_id) and sha_re.fullmatch(before_id):
+        snapshot_parents.setdefault(snap_id, set()).add(before_id)
+
+  seen = set()
+  stack = [actual_image]
+  matched = False
+  while stack:
+    img = stack.pop()
+    if img in seen:
+      continue
+    seen.add(img)
+    for parent in snapshot_parents.get(img, ()):
+      if parent == expected_image:
+        matched = True
+        break
+      if parent not in seen:
+        stack.append(parent)
+    if matched:
+      break
+
+  if not matched:
+    raise SystemExit(
+      f'Running mx-server image {actual_image} does not match accepted baseline '
+      f'{expected_image} from {baseline_source}'
+    )
+PY
 mkdir -m 700 "$backup"
-# Freeze the accepted baseline, before any merge or production installation.
-test "$(docker inspect mx-server --format '{{.Image}}')" = "$(docker image inspect jason-core-verification:36262517016 --format '{{.Id}}')"
 docker inspect mx-server > "$backup/core-before.json"
 docker inspect mongo redis --format '{{.Name}} {{.Id}} {{.State.StartedAt}}' > "$backup/databases-before.txt"
 pm2 jlist > "$backup/pm2-before.json"
@@ -31,10 +115,10 @@ import os,sys
 s=os.statvfs(sys.argv[1]);assert s.f_bavail*s.f_frsize > 2*int(sys.argv[2])+2*int(sys.argv[3])+2*1024**3,'Insufficient free space for verified rollback'
 PY
 mkdir "$backup/record-before"
-if test -d "$compose_dir/data/mx-space/site-deployment"; then
+if test -d "$record_dir"; then
   echo yes > "$backup/record-dir-existed"
   for name in github-token current.json; do
-    if test -f "$compose_dir/data/mx-space/site-deployment/$name"; then cp -p "$compose_dir/data/mx-space/site-deployment/$name" "$backup/record-before/$name"; fi
+    if test -f "$record_dir/$name"; then cp -p "$record_dir/$name" "$backup/record-before/$name"; fi
   done
 else echo no > "$backup/record-dir-existed"; fi
 # Commit captures the current container layer, including any button-installed Admin.
