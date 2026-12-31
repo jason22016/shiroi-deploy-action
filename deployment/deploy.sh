@@ -22,7 +22,10 @@ printf '%s\n' "$backup" > "$state/rollback-backup"
 python3 - "$state/source-manifest.json" <<'PY'
 import json, pathlib, re, sys
 
-manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+try:
+  manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+except Exception as exc:
+  raise SystemExit(f'Failed to parse source-manifest.json: {exc}') from exc
 if not isinstance(manifest, dict) or set(manifest) != {'core', 'admin', 'shiroi'}:
   raise SystemExit('Invalid source-manifest.json components')
 for name, item in manifest.items():

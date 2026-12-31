@@ -88,9 +88,11 @@ def write_tar_gz(target: pathlib.Path, files: dict[str, bytes]) -> None:
 
 
 SITECUSTOMIZE_CODE = r"""
+import errno
 import io
 import json
 import os
+import stat
 import urllib.request
 
 if not hasattr(os, "statvfs"):
@@ -99,6 +101,33 @@ if not hasattr(os, "statvfs"):
         f_frsize = 4096
 
     os.statvfs = lambda _path: _FakeStatVFS()
+
+_lstat_rules_raw = os.environ.get("FAKE_LSTAT_RULES")
+if _lstat_rules_raw:
+    _lstat_rules = json.loads(_lstat_rules_raw)
+    _orig_lstat = os.lstat
+
+    class _FakeStatResult:
+        def __init__(self, st_mode: int):
+            self.st_mode = st_mode
+
+    def _norm_key(p) -> str:
+        return os.path.normcase(os.path.normpath(os.fspath(p)))
+
+    _norm_rules = {_norm_key(k): v for k, v in _lstat_rules.items()}
+
+    def _patched_lstat(path, *args, **kwargs):
+        rule = _norm_rules.get(_norm_key(path))
+        if rule is not None:
+            if rule == "symlink":
+                return _FakeStatResult(stat.S_IFLNK | 0o777)
+            if rule == "eacces":
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+            if rule == "eloop":
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links", os.fspath(path))
+        return _orig_lstat(path, *args, **kwargs)
+
+    os.lstat = _patched_lstat
 
 _mock_release = os.environ.get("MOCK_GITHUB_RELEASE_JSON")
 if _mock_release is not None:
@@ -181,6 +210,17 @@ def parse_compose_file(path: pathlib.Path) -> dict:
             if re.match(r"^\s{0,4}\S", line):
                 in_env = False
                 continue
+            m_list = re.match(r"^\s+-\s+(.+?)\s*$", line)
+            if m_list:
+                item = m_list.group(1).strip()
+                if (item.startswith("'") and item.endswith("'")) or (item.startswith('"') and item.endswith('"')):
+                    item = item[1:-1]
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    result["environment"][k.strip()] = v.replace("$$", "$")
+                else:
+                    result["environment"][item.strip()] = None
+                continue
             m_kv = re.match(r"^\s+([A-Za-z0-9_]+):\s*(.*?)\s*$", line)
             if m_kv:
                 k, v = m_kv.group(1), m_kv.group(2)
@@ -241,6 +281,14 @@ def main():
                 return
             if fmt == "{{.State.Running}}":
                 print("true" if c["State"]["Running"] else "false")
+                return
+            if fmt == "{{.State.Running}} {{.State.Paused}} {{.State.Restarting}} {{.State.Status}} {{.Image}}":
+                st = c["State"]
+                running = "true" if st.get("Running") else "false"
+                paused = "true" if st.get("Paused") else "false"
+                restarting = "true" if st.get("Restarting") else "false"
+                status = st.get("Status", "running" if st.get("Running") else "exited")
+                print(f"{running} {paused} {restarting} {status} {c['Image']}")
                 return
             raise SystemExit(f"Unsupported mx-server format: {fmt}")
 
@@ -475,7 +523,7 @@ def main():
             state["containers"]["mx-server"] = {
                 "Id": new_cid,
                 "Image": img["Id"],
-                "State": {"Running": True},
+                "State": {"Running": True, "Paused": False, "Restarting": False, "Status": "running"},
                 "Config": {
                     "Env": [f"{k}={v}" for k, v in sorted(base_env_dict.items())],
                     "Entrypoint": old["Config"]["Entrypoint"],
@@ -554,7 +602,7 @@ class FakeServerHarness:
 
     def __init__(self, bash_exe: str):
         self.bash_exe = bash_exe
-        self.root = pathlib.Path(tempfile.mkdtemp(prefix="deploy_test_"))
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="deploy_test_")).resolve()
         self.home = self.root / "home"
         self.tmp = self.root / "tmp"
         self.bin_dir = self.root / "bin"
@@ -598,6 +646,8 @@ class FakeServerHarness:
         write_lf(self.bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n", executable=True)
 
         # Set up fake ~/mx-space/core and ~/shiro layout
+        self.stage_root = self.tmp if os.name == "nt" else pathlib.Path("/tmp")
+        self._staged_paths: list[pathlib.Path] = []
         self.compose_dir = self.home / "mx-space" / "core"
         self.data_dir = self.compose_dir / "data" / "mx-space"
         self.record_dir = self.data_dir / "site-deployment"
@@ -608,7 +658,13 @@ class FakeServerHarness:
 
         write_lf(
             self.compose_dir / "docker-compose.yml",
-            "services:\n  app:\n    image: innei/mx-server:latest\n    environment:\n      TZ: Asia/Shanghai\n      JWT_SECRET: 's3cr3t$$with$$dollar'\n",
+            "services:\n"
+            "  app:\n"
+            "    image: innei/mx-server:latest\n"
+            "    environment:\n"
+            "      - TZ=Asia/Shanghai\n"
+            "      - NODE_ENV=production\n"
+            "      - JWT_SECRET=s3cr3t$$with$$dollar\n",
         )
         write_lf(self.data_dir / "sample.txt", "hello")
         write_lf(self.shiro_dir / ".env", "NEXT_PUBLIC_API_URL=https://api.example.test/api/v2\n")
@@ -627,6 +683,9 @@ class FakeServerHarness:
         with_current_json: bool = True,
         with_legacy_image: bool = False,
         mx_running: bool = True,
+        mx_paused: bool = False,
+        mx_restarting: bool = False,
+        mx_status: str | None = None,
     ) -> dict[str, str]:
         img_id = make_sha(f"prod-image:{core_version}:{admin_version}")
         base_env = [
@@ -684,7 +743,18 @@ class FakeServerHarness:
                 "mx-server": {
                     "Id": hashlib.sha256(b"initial-mx-server").hexdigest(),
                     "Image": img_id,
-                    "State": {"Running": mx_running},
+                    "State": {
+                        "Running": mx_running,
+                        "Paused": mx_paused,
+                        "Restarting": mx_restarting,
+                        "Status": mx_status
+                        if mx_status is not None
+                        else (
+                            "paused"
+                            if mx_paused
+                            else ("restarting" if mx_restarting else ("running" if mx_running else "exited"))
+                        ),
+                    },
                     "Config": {
                         "Env": sorted(container_env),
                         "Entrypoint": ["docker-entrypoint.sh"],
@@ -739,8 +809,10 @@ class FakeServerHarness:
         }
         self.save_docker_state(state)
 
-        if self.record_dir.exists():
+        if self.record_dir.is_dir() and not self.record_dir.is_symlink():
             shutil.rmtree(self.record_dir)
+        elif self.record_dir.exists() or self.record_dir.is_symlink():
+            self.record_dir.unlink()
         if with_current_json:
             self.record_dir.mkdir(parents=True)
             write_lf(self.record_dir / "github-token", "fake-token-not-secret\n")
@@ -768,10 +840,12 @@ class FakeServerHarness:
     def save_docker_state(self, state: dict) -> None:
         self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
-    def build_env(self, mock_release_json: str | None = None) -> dict[str, str]:
+    def build_env(
+        self,
+        mock_release_json: str | None = None,
+        lstat_rules: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         env = os.environ.copy()
-        sep = ";" if os.name == "nt" else ":"
-        bin_str = to_posix_path(self.bin_dir) if os.name == "nt" else str(self.bin_dir)
         existing_path = env.get("PATH", "")
         if os.name == "nt":
             bash_path = pathlib.Path(self.bash_exe).resolve()
@@ -786,6 +860,10 @@ class FakeServerHarness:
         env["TMPDIR"] = to_posix_path(self.tmp)
         env["PYTHONPATH"] = str(self.py_site)
         env["FAKE_DOCKER_STATE"] = str(self.state_path)
+        if lstat_rules:
+            env["FAKE_LSTAT_RULES"] = json.dumps(lstat_rules)
+        else:
+            env.pop("FAKE_LSTAT_RULES", None)
         if mock_release_json is not None:
             env["MOCK_GITHUB_RELEASE_JSON"] = mock_release_json
         else:
@@ -799,18 +877,25 @@ class FakeServerHarness:
         return env
 
     def stage_preflight(self, run_id: str) -> pathlib.Path:
-        incoming = self.tmp / f"private-update-preflight-{run_id}"
+        incoming = self.stage_root / f"private-update-preflight-{run_id}"
+        if incoming.exists():
+            shutil.rmtree(incoming)
         incoming.mkdir(parents=True, exist_ok=True)
+        self._staged_paths.append(incoming)
         for name in ("preflight.sh", "rollback.sh", "content-fingerprint.js"):
             copy_lf(DEPLOYMENT_DIR / name, incoming / name, executable=name.endswith(".sh"))
         return incoming
 
-    def run_preflight(self, run_id: str) -> subprocess.CompletedProcess[str]:
+    def run_preflight(
+        self,
+        run_id: str,
+        lstat_rules: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         incoming = self.stage_preflight(run_id)
         script = to_posix_path(incoming / "preflight.sh")
         return subprocess.run(
             [self.bash_exe, script, run_id],
-            env=self.build_env(),
+            env=self.build_env(lstat_rules=lstat_rules),
             capture_output=True,
             text=True,
         )
@@ -818,22 +903,30 @@ class FakeServerHarness:
     def stage_deploy(
         self,
         run_id: str,
-        manifest: dict,
+        manifest: dict | None,
         fail_health: bool = False,
         fail_admin_check: bool = False,
         core_version_override: str | None = None,
         admin_version_override: str | None = None,
+        raw_manifest_text: str | None = None,
     ) -> pathlib.Path:
-        incoming = self.tmp / f"site-deployment-{run_id}"
+        incoming = self.stage_root / f"site-deployment-{run_id}"
+        if incoming.exists():
+            shutil.rmtree(incoming)
         incoming.mkdir(parents=True, exist_ok=True)
+        self._staged_paths.append(incoming)
         copy_lf(DEPLOYMENT_DIR / "deploy.sh", incoming / "deploy.sh", executable=True)
         copy_lf(DEPLOYMENT_DIR / "content-fingerprint.js", incoming / "content-fingerprint.js")
-        write_lf(incoming / "source-manifest.json", json.dumps(manifest, indent=2) + "\n")
+        if raw_manifest_text is not None:
+            write_lf(incoming / "source-manifest.json", raw_manifest_text)
+        else:
+            write_lf(incoming / "source-manifest.json", json.dumps(manifest, indent=2) + "\n")
         write_lf(incoming / "release-sha", make_commit(f"deploy-repo-{run_id}") + "\n")
         write_lf(incoming / "github-token", "fake-token-not-secret\n")
 
-        core_v = core_version_override or str(manifest.get("core", {}).get("version", "10.1.11"))
-        admin_v = admin_version_override or str(manifest.get("admin", {}).get("version", "6.1.6"))
+        manifest_dict = manifest if isinstance(manifest, dict) else {}
+        core_v = core_version_override or str(manifest_dict.get("core", {}).get("version", "10.1.11"))
+        admin_v = admin_version_override or str(manifest_dict.get("admin", {}).get("version", "6.1.6"))
 
         core_files = {
             "main.mjs": f"export const version = '{core_v}';\n".encode("utf-8"),
@@ -871,16 +964,18 @@ class FakeServerHarness:
         self,
         run_id: str,
         backup_id: str,
-        manifest: dict,
+        manifest: dict | None,
         fail_health: bool = False,
         fail_admin_check: bool = False,
         mock_release_json: str | None = None,
+        raw_manifest_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         incoming = self.stage_deploy(
             run_id,
             manifest,
             fail_health=fail_health,
             fail_admin_check=fail_admin_check,
+            raw_manifest_text=raw_manifest_text,
         )
         script = to_posix_path(incoming / "deploy.sh")
         return subprocess.run(
@@ -900,6 +995,8 @@ class FakeServerHarness:
         )
 
     def cleanup(self) -> None:
+        for path in self._staged_paths:
+            shutil.rmtree(path, ignore_errors=True)
         shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -1326,6 +1423,155 @@ class DeploymentPipelineTests(unittest.TestCase):
         dp = self.harness.run_deploy("5002", "5001", manifest)
         self.assertNotEqual(dp.returncode, 0)
         self.assertIn("Production changed after backup", dp.stderr)
+
+    def test_preflight_rejects_non_directory_record_dir_without_legacy_fallback(self) -> None:
+        # Even when legacy verification image is running, a non-directory at site-deployment MUST fail closed.
+        self.harness.init_production_state(with_current_json=False, with_legacy_image=True)
+        write_lf(self.harness.record_dir, "corrupt-file-not-a-dir\n")
+
+        res = self.harness.run_preflight("7001")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("not a regular directory", res.stderr)
+        self.assertFalse((self.harness.backup_root / "7001").exists())
+
+    def test_preflight_rejects_missing_current_json_when_github_token_exists(self) -> None:
+        # If github-token exists without current.json, private updates were already installed; never fall back to legacy.
+        self.harness.init_production_state(with_current_json=False, with_legacy_image=True)
+        self.harness.record_dir.mkdir(parents=True, exist_ok=True)
+        write_lf(self.harness.record_dir / "github-token", "existing-token\n")
+
+        res = self.harness.run_preflight("7002")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("refusing legacy baseline fallback", res.stderr)
+        self.assertFalse((self.harness.backup_root / "7002").exists())
+
+    def test_preflight_rejects_non_regular_github_token(self) -> None:
+        (self.harness.record_dir / "github-token").unlink()
+        (self.harness.record_dir / "github-token").mkdir()
+
+        res = self.harness.run_preflight("7003")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Deployment credential is not a regular file", res.stderr)
+        self.assertFalse((self.harness.backup_root / "7003").exists())
+
+    def test_preflight_rejects_paused_and_restarting_mx_server(self) -> None:
+        # Docker reports State.Running=true for paused containers; preflight must still reject them.
+        self.harness.init_production_state(mx_running=True, mx_paused=True, mx_status="paused")
+        res_paused = self.harness.run_preflight("7004")
+        self.assertNotEqual(res_paused.returncode, 0)
+        self.assertIn("not running", res_paused.stderr)
+        self.assertFalse((self.harness.backup_root / "7004").exists())
+
+        self.harness.init_production_state(mx_running=True, mx_restarting=True, mx_status="restarting")
+        res_restarting = self.harness.run_preflight("7005")
+        self.assertNotEqual(res_restarting.returncode, 0)
+        self.assertIn("not running", res_restarting.stderr)
+        self.assertFalse((self.harness.backup_root / "7005").exists())
+
+    def test_preflight_rejects_symlinks_and_lstat_oserrors_without_fallback(self) -> None:
+        # Simulated POSIX lstat edge cases executed through real preflight.sh (works on Windows and POSIX).
+        current_path = self.harness.record_dir / "current.json"
+        token_path = self.harness.record_dir / "github-token"
+
+        # 1. Symlink at current.json pointing to an existing regular file must still be rejected.
+        res_sym_cur = self.harness.run_preflight("7101", lstat_rules={str(current_path): "symlink"})
+        self.assertNotEqual(res_sym_cur.returncode, 0)
+        self.assertIn("Deployment record is not a regular file", res_sym_cur.stderr)
+        self.assertFalse((self.harness.backup_root / "7101").exists())
+
+        # 2. Symlink at record_dir must be rejected even if legacy image is running.
+        self.harness.init_production_state(with_current_json=False, with_legacy_image=True)
+        self.harness.record_dir.mkdir(parents=True, exist_ok=True)
+        res_sym_dir = self.harness.run_preflight("7102", lstat_rules={str(self.harness.record_dir): "symlink"})
+        self.assertNotEqual(res_sym_dir.returncode, 0)
+        self.assertIn("not a regular directory", res_sym_dir.stderr)
+
+        # 3. EACCES and ELOOP inspecting current.json must fail closed, never falling back to legacy image.
+        res_eacces = self.harness.run_preflight("7103", lstat_rules={str(current_path): "eacces"})
+        self.assertNotEqual(res_eacces.returncode, 0)
+        self.assertIn("Failed to inspect", res_eacces.stderr)
+
+        res_eloop = self.harness.run_preflight("7104", lstat_rules={str(current_path): "eloop"})
+        self.assertNotEqual(res_eloop.returncode, 0)
+        self.assertIn("Failed to inspect", res_eloop.stderr)
+
+        # 4. Symlink at github-token must be rejected.
+        self.harness.init_production_state(with_current_json=True)
+        res_sym_tok = self.harness.run_preflight("7105", lstat_rules={str(token_path): "symlink"})
+        self.assertNotEqual(res_sym_tok.returncode, 0)
+        self.assertIn("Deployment credential is not a regular file", res_sym_tok.stderr)
+
+        # 5. Symlinked metadata file inside backup_root must be ignored by snapshot lineage tracing.
+        current_id = json.loads(current_path.read_text(encoding="utf-8"))["imageId"]
+        snap_id = make_sha("symlinked-backup-snap")
+        bdir = self.harness.backup_root / "9050"
+        bdir.mkdir(parents=True)
+        write_lf(bdir / "status", "verified\n")
+        write_lf(bdir / "snapshot-image-id", snap_id + "\n")
+        write_lf(bdir / "core-before.json", json.dumps([{"Image": current_id}]))
+
+        state = self.harness.load_docker_state()
+        state["containers"]["mx-server"]["Image"] = snap_id
+        self.harness.save_docker_state(state)
+
+        for inner in ("status", "snapshot-image-id", "core-before.json"):
+            res_inner = self.harness.run_preflight("7106", lstat_rules={str(bdir / inner): "symlink"})
+            self.assertNotEqual(res_inner.returncode, 0, f"Expected symlinked {inner} to be ignored")
+            self.assertIn("does not match accepted baseline", res_inner.stderr)
+
+        # 6. If the host supports real os.symlink (POSIX / Windows Developer Mode), also verify real symlinks.
+        probe_target = self.harness.tmp / "symlink_probe_target"
+        probe_link = self.harness.tmp / "symlink_probe_link"
+        write_lf(probe_target, "ok")
+        can_symlink = False
+        try:
+            os.symlink(probe_target, probe_link)
+            can_symlink = True
+        except OSError:
+            can_symlink = False
+        if can_symlink:
+            self.harness.init_production_state(with_current_json=False, with_legacy_image=True)
+            self.harness.record_dir.mkdir(parents=True, exist_ok=True)
+            # Dangling symlink at current.json must not fall back to legacy image.
+            os.symlink(self.harness.tmp / "does-not-exist", current_path)
+            res_real_dangling = self.harness.run_preflight("7107")
+            self.assertNotEqual(res_real_dangling.returncode, 0)
+            self.assertIn("not a regular file", res_real_dangling.stderr)
+
+            # Symlink pointing to a valid JSON file must also be rejected.
+            current_path.unlink()
+            valid_outside = self.harness.tmp / "outside_current.json"
+            write_lf(valid_outside, json.dumps({"imageId": make_sha("legacy-verification:36262517016")}))
+            os.symlink(valid_outside, current_path)
+            res_real_target = self.harness.run_preflight("7108")
+            self.assertNotEqual(res_real_target.returncode, 0)
+            self.assertIn("not a regular file", res_real_target.stderr)
+
+    def test_deploy_rejects_corrupt_json_source_manifest(self) -> None:
+        pf = self.harness.run_preflight("7201")
+        self.assertEqual(pf.returncode, 0, pf.stderr)
+
+        initial_cid = self.harness.load_docker_state()["containers"]["mx-server"]["Id"]
+        dp = self.harness.run_deploy("7202", "7201", None, raw_manifest_text="{not valid json\n")
+        self.assertNotEqual(dp.returncode, 0)
+        self.assertIn("Failed to parse source-manifest.json", dp.stderr)
+        self.assertEqual(self.harness.load_docker_state()["containers"]["mx-server"]["Id"], initial_cid)
+
+    def test_e2e_deploy_with_map_style_docker_compose_yml(self) -> None:
+        # Default tests exercise list-style docker-compose.yml; also verify map-style environment syntax.
+        write_lf(
+            self.harness.compose_dir / "docker-compose.yml",
+            "services:\n  app:\n    image: innei/mx-server:latest\n    environment:\n      TZ: Asia/Shanghai\n      NODE_ENV: production\n      JWT_SECRET: 's3cr3t$$with$$dollar'\n",
+        )
+        pf = self.harness.run_preflight("7301")
+        self.assertEqual(pf.returncode, 0, pf.stderr)
+        manifest = {
+            "shiroi": {"version": "6.6.7", "commit": "f84c873ee3dd272ba8e20f4221bc3c2f78561115"},
+            "core": {"version": "10.1.11", "commit": make_commit("core-map-compose")},
+            "admin": {"version": "6.1.6", "commit": make_commit("admin-6.1.6")},
+        }
+        dp = self.harness.run_deploy("7302", "7301", manifest)
+        self.assertEqual(dp.returncode, 0, f"dp failed:\n{dp.stdout}\n{dp.stderr}")
 
 
 if __name__ == "__main__":
