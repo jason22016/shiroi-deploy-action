@@ -4,8 +4,8 @@
     "commit": "f930e30e9cc993263d94d5c390292ec0ea4b505e"
   },
   "core": {
-    "version": "10.2.0",
-    "commit": "60de08fc6572fd9c281bebaa58f724db898abcf9"
+    "version": "10.2.1",
+    "commit": "20ab8316a045012aaf66d6a9b4546729878714b5"
   },
   "admin": {
     "version": "6.2.0",
