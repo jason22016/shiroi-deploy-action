@@ -1,7 +1,7 @@
 {
   "shiroi": {
-    "version": "6.7.2",
-    "commit": "b2326b1367a4dd9c9f7deb06971129eb6832a428"
+    "version": "6.7.3",
+    "commit": "e169df0cc001ec772624ccfdddf9391e0130ea48"
   },
   "core": {
     "version": "10.2.1",
