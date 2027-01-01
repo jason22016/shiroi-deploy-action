@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jason22016/shiroi
-          ref: 'f930e30e9cc993263d94d5c390292ec0ea4b505e' # Shiroi 6.7.0
+          ref: '46bfaa6678e82bea84ddb43da805ba58ee003822' # Shiroi 6.7.1
           token: ${{ secrets.GH_PAT }} # `GH_PAT` is a secret that contains your PAT
           fetch-depth: 0
           lfs: true
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jason22016/shiroi
-          ref: 'f930e30e9cc993263d94d5c390292ec0ea4b505e' # Shiroi 6.7.0
+          ref: '46bfaa6678e82bea84ddb43da805ba58ee003822' # Shiroi 6.7.1
           token: ${{ secrets.GH_PAT }} # `GH_PAT` is a secret that contains your PAT
           fetch-depth: 0
           lfs: true
